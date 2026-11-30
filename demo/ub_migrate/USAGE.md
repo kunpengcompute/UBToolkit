@@ -194,20 +194,33 @@ ubsectl display cluster
 ubsectl display node
 ```
 
-### 2.2 CNA / EID（源节点）
+### 2.2 CNA 及 UVB 通信配置
 
 ```bash
-# 节点6
+# 各节点
 cat /proc/sentry_remote_reporter/cna
-cat /proc/sentry_remote_reporter/eid
-cat /proc/sentry_remote_reporter/panic
 ```
 
-为空时先配置：
+关闭 URMA 通信：
 
 ```bash
+# 各节点
+sentryctl set sentry_remote_reporter --urma_comm=off
+```
+
+设置各节点的 UVB 对端 CNA：
+
+```bash
+# 各节点设置其余节点的 CNA，以示例 4 节点为例
+# 其中 cnaN 为节点N 的 CNA 数值，取自各节点的 /proc/sentry_remote_reporter/cna
+# 节点1
+sentryctl set sentry_uvb_comm --server_cna="cna2;cna3;cna6"
+# 节点2
+sentryctl set sentry_uvb_comm --server_cna="cna1;cna3;cna6"
+# 节点3
+sentryctl set sentry_uvb_comm --server_cna="cna1;cna2;cna6"
 # 节点6
-sentryctl set sentry_remote_reporter --cna=123 --eid=0:0:0:0:0:0:0:6 --panic=on --panic_timeout_ms=35000
+sentryctl set sentry_uvb_comm --server_cna="cna1;cna2;cna3"
 ```
 
 ### 2.3 共享内存能力位
@@ -266,17 +279,14 @@ shm: name=demo_shm size=64M unit_size=... export_slot=6 host=<节点6> stage=EXI
 核对（节点6）：
 
 ```bash
-# 账本：借出记录
-ubsectl display memory -t node_lend
-
-# 共享内存记录：name / type / borrow_node / lend_node / lend_size / status
+# 共享内存账本：name / type / borrow_node / lend_node / lend_numa / lend_size / status / handle
 ubsectl display memory -t borrow_detail -bt share -n demo_shm
 
 # 设备
 ls -l /dev/obmm_shmdev*
 ```
 
-`borrow_detail` 中应出现 `name=demo_shm`、`type=share`、`lend_node=<节点6>`、`lend_size=67108864`（64MiB），状态为 `single` 或 `exporting`。
+`borrow_detail` 中应出现 `name=demo_shm`、`type=share`、`lend_node=<节点6>`、`lend_size=64`（单位 MB，单 NUMA 时为 64，多 NUMA 时按 NUMA 分行）、`status=done`（导出完成，导出中为 `exporting`）。此时尚未 attach，`borrow_node` 为空。
 
 ### A-2 节点1：确认可见并 attach（后台）
 
@@ -301,10 +311,7 @@ SEAL 完成：pages=... size=64M 用时=...ms mismatch=0
 核对（节点1）：
 
 ```bash
-# 借入记录
-ubsectl display memory -t node_borrow
-
-# 共享内存记录：此时 lend_node 应为节点6、borrow_node 为节点1
+# 共享内存账本：此时 lend_node 为节点6、borrow_node 为节点1、handle 为 memid 列表
 ubsectl display memory -t borrow_detail -bt share -n demo_shm
 
 # 设备：应出现与 memid 对应的节点
@@ -314,7 +321,7 @@ ls -l /dev/obmm_shmdev*
 cat /sys/devices/obmm/obmm_shmdev<memid>/backend_type
 ```
 
-### A-4 节点1：前台订阅并等待（占用当前终端）
+### A-3 节点1：前台订阅并等待（占用当前终端）
 
 ```bash
 # 节点1：直接前台运行，不要加 nohup，也不要重定向；保持这个终端
@@ -335,7 +342,7 @@ cat /sys/devices/obmm/obmm_shmdev<memid>/backend_type
   --cancel-at EXPORTING --poll-ms 20
 ```
 
-先订阅事件，收到事件后发起迁移，再在同一进程内轮询状态；观察到 `EXPORTING` 时调用 `ubs_mem_shm_migrate_cancel`。取消演练结束后如需继续正常迁移，需要重新运行上面的普通 `watch` 命令并重新触发 A-5。
+先订阅事件，收到事件后发起迁移，再在同一进程内轮询状态；观察到 `EXPORTING` 时调用 `ubs_mem_shm_migrate_cancel`。取消演练结束后如需继续正常迁移，需要重新运行上面的普通 `watch` 命令并重新触发 A-4。
 
 取消窗口说明：
 
@@ -351,14 +358,14 @@ ps -ef | grep migrate_demo | grep watch
 ss -xlp 2>/dev/null | grep xalarm
 ```
 
-### A-5 节点1：另开终端触发故障事件
+### A-4 节点1：另开终端触发故障事件
 
 ```bash
-# 节点1：在另一个终端执行，不要占用 A-4 的终端
+# 节点1：在另一个终端执行，不要占用 A-3 的终端
 ./migrate_demo fake-fault --cna 123 --eid 0:0:0:0:0:0:0:6 --event 1007
 ```
 
-### A-6 节点1：在 A-4 的终端直接观察迁移
+### A-5 节点1：在 A-3 的终端直接观察迁移
 
 watch 检测到事件后自动发起迁移，并在同一会话按 `--poll-ms` 打印状态，不需要 `tail` 日志文件。期望：
 
@@ -384,14 +391,10 @@ MIGRATE SUCCESS（migrate_get: state=SUCCESS；ubs_mem_shm_get: export_slot=2 ho
 核对（迁移确实发生，而不只是日志）：
 
 ```bash
-# 节点1：共享内存记录的 lend_node 应从 6 变为 2
+# 任一节点：共享内存记录的 lend_node 应从 6 变为 2，lend_size 与 handle 不变
 ubsectl display memory -t borrow_detail -bt share -n demo_shm
 
-# 节点2：出现新的借出记录
-ubsectl display memory -t node_lend
-
-# 节点6：原借出记录应消失或状态改变
-ubsectl display memory -t node_lend
+# 迁移刚结束时可能同时看到 lend_node 为 6 和 2 的两条记录（账本仍在收敛），稍后重查
 
 # 节点1：设备节点不变，仍是同一块内存
 ls -l /dev/obmm_shmdev*
@@ -404,7 +407,7 @@ grep -E "migrate|Accept|PrepareMigrateExport|AllocateNewExport|Converge" /var/lo
 grep -E "FilterChain|ScheduleBorrow|TopoReachability" /var/log/ubse/ubse_mem_scheduler.log | tail -n 20
 ```
 
-### A-7 节点1：停止业务并全量校验
+### A-6 节点1：停止业务并全量校验
 
 ```bash
 # 节点1
@@ -422,7 +425,7 @@ RESULT: PASS —— 数据一致性校验通过（checks=..., mismatch=0）；�
 导出节点: 6 -> 2（已观测到迁移）；VA 首地址=0x... 未变化
 ```
 
-### A-8 清理
+### A-7 清理
 
 ```bash
 # 节点1：解除导入
@@ -500,11 +503,11 @@ tail -n 3 export.log
 ./migrate_demo fake-fault --cna 123 --eid 0:0:0:0:0:0:0:6 --event 1007
 ```
 
-订阅、等待和事件确认行为同 A-4/A-5。
+订阅、等待和事件确认行为同 A-3/A-4。
 
 ### B-4 节点1：观察迁移（差异：目标节点1）
 
-watch 输出结构同 A-6，以下字段不同：
+watch 输出结构同 A-5，以下字段不同：
 
 ```text
 FAULT_CONFIRMED：事件来源=节点6，允许把 demo_shm 迁到节点1
@@ -516,17 +519,13 @@ MIGRATE SUCCESS（... export_slot=1 host=<节点1>）
 
 `business.log` 出现 `BACKEND_MOVED export_slot=6 -> 1（原 VA 不变，映射未重建）`。
 
-核对（节点1、节点6）：
+核对（节点1、节点3）：
 
 ```bash
-# 节点1：lend_node 从 6 变为 1，borrow_node 仍为 1
+# 任一节点：lend_node 从 6 变为 1，borrow_node 仍为 1
 ubsectl display memory -t borrow_detail -bt share -n demo_shm
 
-# 节点1：出现借出记录
-ubsectl display memory -t node_lend
-
-# 节点6：原借出记录消失或状态改变
-ubsectl display memory -t node_lend
+# 迁移刚结束时可能同时看到 lend_node 为 6 和 1 的两条记录（账本仍在收敛），稍后重查
 
 # 节点1：设备节点不变
 ls -l /dev/obmm_shmdev*
@@ -536,9 +535,9 @@ cat /sys/devices/obmm/obmm_shmdev<memid>/backend_type
 grep -E "migrate|Accept|PrepareMappedExport|BeginExport|EndExport" /var/log/ubse/ubse.log | tail -n 20
 ```
 
-### B-5 节点1：停止业务并全量校验（同 A-7）
+### B-5 节点1：停止业务并全量校验（同 A-6）
 
-按 A-7 执行。期望：
+按 A-6 执行。期望：
 
 ```text
 BACKEND_MOVED export_slot=6 -> 1（原 VA 不变，映射未重建）
@@ -561,7 +560,7 @@ kill -INT $(cat business.pid) 2>/dev/null
 kill $(cat export.pid) 2>/dev/null
 ```
 
-核对（节点1）：`borrow_detail` 为空、`node_lend` 不再出现 `demo_shm`、对应 `/dev/obmm_shmdev*` 消失。
+核对（节点1）：`borrow_detail -bt share -n demo_shm` 无输出、对应 `/dev/obmm_shmdev*` 消失。
 
 ## 5. 迁移限制
 
@@ -571,3 +570,110 @@ kill $(cat export.pid) 2>/dev/null
 2. **目标节点受限。** 目标必须存在、`WORKING`、不同于当前导出节点，且有足够容量；模式 B 的目标必须先 attach 且导入布局完整。不满足返回 `1013`/`1043`。
 3. **取消窗口。** 仅 `INIT`/`EXPORTING` 可取消，`DATA_COPYING` 及之后返回 `1043`；窗口约 0.2s。
 4. **其他。** 需要 `mem.shm.migrate` 权限；demo 默认 120s 超时，大容量可能先超时但迁移未必失败；只支持共享内存借用（share），使用 `--lender`，单次最多 4096 个块。
+
+---
+
+## 6. 编程指南：迁移接口对接
+
+迁移共享内存的导出对象从当前借出节点迁到另一个节点，使用方的名称、虚拟地址（VA）和导入设备 `memId` 保持不变，后端由底层在线切换，业务不需要 detach、重新 attach 或 `mmap`。
+
+迁移不绑定故障场景：节点计划内升级或下线、容量与拓扑调整、负载均衡、故障规避都可以调用同一套接口，何时发起、选择哪个目标由调用方决定。本 demo 的 xalarm 订阅只是触发方式之一。调用可在任一部署了 ubse-client 的节点发起，请求由 master 处理。
+
+### 6.1 接口与流程
+
+```c
+int32_t ubs_mem_shm_migrate(const char *name, uint32_t target_slot_id);
+int32_t ubs_mem_shm_migrate_get(const char *name, ubs_mem_shm_migrate_desc_t **desc);
+int32_t ubs_mem_shm_migrate_cancel(const char *name);
+```
+
+1. 选择目标 slot。
+2. 受理：`ubs_mem_shm_migrate(name, dst_slot)` 返回 0 表示会话已建立，由 master 异步执行；同名已有非终态会话时返回 1042。
+3. 轮询：`ubs_mem_shm_migrate_get` 读到终态，`migrated_memids`/`total_memids` 为整块进度。
+4. 收尾：`SUCCESS` 后可按需调用 `ubs_mem_shm_get` 复核 `export_node`。
+
+`migrate_get` 返回的 `desc` 由接口分配，调用方 `free`；无会话返回 1007，主备倒换对账期间返回 1045。受理成功后不要反复调用 `migrate` 试探进度。
+
+### 6.2 受理返回码
+
+| 返回码 | 含义 | 处理 |
+| --- | --- | --- |
+| 0 | 已受理 | 轮询 |
+| 1042 | 同 name 存在非终态会话 | 不重复受理，直接轮询；`desc->dst_slot_id` 可确认现有会话的目标 |
+| 1043 | 预检不通过：导出状态、目标节点或导入布局不满足 | 修正条件后重新受理 |
+| 1044 | 存在重建限制，禁止继续使用或再次迁移 | detach、delete 后重建 |
+| 1045 | master 主备倒换后对账采集中 | 唯一可原样重试的返回码，1s 间隔、上限 30s |
+| 1007 | 共享内存或源导出对象不存在 | 不重试 |
+| 1013 | 目标节点导出调度失败 | 更换目标或释放资源 |
+| 1003、30 | 属主或接口权限校验不通过 | 配置 `allowedUsers` 或角色权限 |
+| 41 | master 的 libobmm 不支持迁移切换 | 升级组件 |
+| 1 | 参数非法 | 修正参数 |
+
+只有 0 与 1042 存在可轮询会话；IPC 失败（20、21、22）可重试一次。
+
+### 6.3 示例
+
+头文件为 `<ubse/ubs_engine_mem.h>`、`<ubse/ubs_error.h>`，链接 `-lubse-client`。以下为受理并等待终态的最小实现：
+
+```c
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+
+#include <ubse/ubs_engine_mem.h>
+#include <ubse/ubs_error.h>
+
+/* 返回 0 成功，2 失败，3 已取消，5 本地等待超时，-1 受理失败 */
+static int migrate_and_wait(const char *name, uint32_t dst_slot)
+{
+    int32_t ret = ubs_mem_shm_migrate(name, dst_slot);
+    if (ret != UBS_SUCCESS && ret != UBS_ENGINE_ERR_MIGRATE_IN_PROGRESS) {
+        return -1;                                 /* 按 §6.2 处理 */
+    }
+
+    /* 50ms 一轮，最多等待 120s；超时只结束本地等待，迁移可能仍在继续 */
+    for (int i = 0; i < 2400; i++) {
+        ubs_mem_shm_migrate_desc_t *desc = NULL;
+        int32_t st;
+
+        ret = ubs_mem_shm_migrate_get(name, &desc);
+        if (ret == UBS_SUCCESS && desc != NULL) {
+            st = (int32_t)desc->state;
+            printf("state=%d %u/%u\n", st, desc->migrated_memids, desc->total_memids);
+            if (st == UBS_MEM_MIGRATE_STATE_FAILED) {
+                printf("error_code=%d msg=%s\n", desc->error_code, desc->error_msg);
+            }
+            free(desc);
+            if (st >= UBS_MEM_MIGRATE_STATE_SUCCESS) {  /* 4/5/6 均为终态 */
+                return st == UBS_MEM_MIGRATE_STATE_SUCCESS ? 0
+                       : (st == UBS_MEM_MIGRATE_STATE_FAILED ? 2 : 3);
+            }
+        } else {
+            printf("migrate_get ret=%d\n", ret);
+        }
+        usleep(50000);
+    }
+    return 5;
+}
+```
+
+`migrate_get` 成功返回的 `desc` 由接口分配，调用方必须 `free`；返回非 0（例如 1007、1045）不代表迁移失败，示例继续轮询。终态后停止轮询即可，无需删除会话。示例每轮打印一次状态，实际可按状态或进度变化打印。
+
+`INIT`(0) → `EXPORTING`(1) → `DATA_COPYING`(2) → `FINISHING`(3)，终态为 `SUCCESS`(4)、`FAILED`(5)、`CANCELED`(6)；失败或取消时已完成的块保留。
+
+### 6.4 取消与复核
+
+```c
+/* 取消：仅 INIT/EXPORTING 阶段有效；返回 0 表示已受理，仍需轮询到 CANCELED 或 FAILED */
+int32_t cr = ubs_mem_shm_migrate_cancel(name);
+printf("cancel ret=%d\n", cr);
+
+/* 复核：SUCCESS 后查询账本，确认导出节点已切换到目标 slot */
+ubs_mem_shm_desc_t *sd = NULL;
+if (ubs_mem_shm_get(name, &sd) == UBS_SUCCESS && sd != NULL) {
+    printf("export_slot=%u\n", sd->export_node.slot_id);
+    free(sd);
+}
+```
+
+取消返回 `1045` 可稍后重试，返回 `1007` 表示已无会话。完整实现（重试、速度统计、账本复核）见 `src/migrate_demo.c` 的 `run_migration`。
