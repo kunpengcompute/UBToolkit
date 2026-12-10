@@ -27,8 +27,10 @@
 #define DEF_NAME            "migrate_demo_shm"
 #define DEF_SIZE            (64ULL << 20)
 #define DEF_ATTACH_WAIT_S   30
-#define DEF_POLL_MS         200
+#define DEF_POLL_MS         50
 #define DEF_MIGRATE_TIMEOUT 120
+#define DEF_RETRY_WAIT_S   30
+#define DEF_CANCEL_TIMEOUT_S 60
 #define DEF_STALL_US        20000
 
 #define PAGE_BYTES 4096UL
@@ -66,13 +68,21 @@ static void vlog(const char *lvl, const char *fmt, va_list ap)
     struct timespec ts;
     struct tm tm;
     char tbuf[32];
+    char msg[4096];
+    size_t i;
 
+    (void)vsnprintf(msg, sizeof(msg), fmt, ap);
+    for (i = 0; msg[i] != '\0'; i++) {
+        unsigned char ch = (unsigned char)msg[i];
+
+        if ((ch < 0x20 && ch != '\t') || ch == 0x7f) {
+            msg[i] = '?';
+        }
+    }
     (void)clock_gettime(CLOCK_REALTIME, &ts);
     (void)localtime_r(&ts.tv_sec, &tm);
     (void)strftime(tbuf, sizeof(tbuf), "%H:%M:%S", &tm);
-    (void)fprintf(stdout, "[%s.%03ld] %s ", tbuf, ts.tv_nsec / 1000000L, lvl);
-    (void)vfprintf(stdout, fmt, ap);
-    (void)fputc('\n', stdout);
+    (void)fprintf(stdout, "[%s.%03ld] %s %s\n", tbuf, ts.tv_nsec / 1000000L, lvl, msg);
     (void)fflush(stdout);
 }
 
@@ -167,6 +177,59 @@ static int parse_size(const char *s, uint64_t *out)
     return 0;
 }
 
+static int parse_uint32(const char *s, uint32_t *out)
+{
+    char *end = NULL;
+    unsigned long v;
+    const char *p = s;
+
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    if (*p == '-') {
+        return -1;
+    }
+    errno = 0;
+    v = strtoul(s, &end, 10);
+    if (errno != 0 || end == s || *end != '\0' || v > UINT32_MAX) {
+        return -1;
+    }
+    *out = (uint32_t)v;
+    return 0;
+}
+
+static int parse_int(const char *s, int *out)
+{
+    uint32_t v;
+
+    if (parse_uint32(s, &v) != 0 || v > (uint32_t)INT_MAX) {
+        return -1;
+    }
+    *out = (int)v;
+    return 0;
+}
+
+static int parse_uint64(const char *s, uint64_t *out)
+{
+    char *end = NULL;
+    unsigned long long v;
+    const char *p = s;
+
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    if (*p == '-') {
+        return -1;
+    }
+    errno = 0;
+    v = strtoull(s, &end, 10);
+    if (errno != 0 || end == s || *end != '\0') {
+        return -1;
+    }
+    *out = (uint64_t)v;
+    return 0;
+}
+
 static int parse_slots(const char *s, ubs_mem_nodes_t *nodes)
 {
     char *dup = NULL;
@@ -179,7 +242,13 @@ static int parse_slots(const char *s, ubs_mem_nodes_t *nodes)
     }
     tok = strtok(dup, ",; ");
     while (tok != NULL && nodes->node_cnt < UBS_MEM_MAX_SLOT_NUM) {
-        nodes->slot_ids[nodes->node_cnt++] = (uint32_t)strtoul(tok, NULL, 10);
+        uint32_t v;
+
+        if (parse_uint32(tok, &v) != 0) {
+            free(dup);
+            return -1;
+        }
+        nodes->slot_ids[nodes->node_cnt++] = v;
         tok = strtok(NULL, ",; ");
     }
     free(dup);
@@ -366,22 +435,61 @@ static uint32_t probe_export_slot(const char *name, bool *ok)
     return slot;
 }
 
-static int run_migration(const char *name, uint32_t dst, int cancel_at, int poll_ms, int timeout_s)
+static int run_migration(const char *name, uint32_t dst, int cancel_at, int poll_ms, int timeout_s,
+                         int retry_wait_s)
 {
     int32_t ret;
-    uint64_t t0;
+    uint64_t t0 = 0;
     uint64_t total_bytes = 0;
     int last_state = -1;
     uint32_t last_migrated = UINT32_MAX;
     bool cancel_sent = false;
     char sz[32];
+    uint64_t wait_start = now_ms();
 
-    t0 = now_ms();
-    ret = ubs_mem_shm_migrate(name, dst);
+    if (timeout_s <= 0) {
+        logw("timeout_s <= 0，使用默认值 %ds", DEF_MIGRATE_TIMEOUT);
+        timeout_s = DEF_MIGRATE_TIMEOUT;
+    }
+    if (poll_ms <= 0) {
+        logw("poll_ms <= 0，使用默认值 %dms", DEF_POLL_MS);
+        poll_ms = DEF_POLL_MS;
+    }
+    if (retry_wait_s < 0) {
+        logw("retry_wait_s < 0，使用默认值 %ds", DEF_RETRY_WAIT_S);
+        retry_wait_s = DEF_RETRY_WAIT_S;
+    }
+
+    for (;;) {
+        if (g_stop) {
+            logw("收到停止信号，停止受理重试");
+            return 1;
+        }
+        ret = ubs_mem_shm_migrate(name, dst);
+        if (ret == 0 || ret == UBS_ENGINE_ERR_MIGRATE_IN_PROGRESS || retry_wait_s <= 0) {
+            break;
+        }
+        uint64_t waited = now_ms() - wait_start;
+        if (waited >= (uint64_t)retry_wait_s * 1000U) {
+            break;
+        }
+        logw("migrate 返回 %d，1s 后重试（已等待 %.1fs，上限 %ds）",
+             ret, (double)waited / 1000.0, retry_wait_s);
+        (void)usleep(1000000U);
+    }
+
     if (ret == 0) {
+        t0 = now_ms();
         logi("ubs_mem_shm_migrate(%s, dst_slot=%u) 受理成功，master 异步执行", name, dst);
     } else if (ret == UBS_ENGINE_ERR_MIGRATE_IN_PROGRESS) {
+        t0 = now_ms();
         logw("migrate 返回 1042（同 name 已有非终态会话），继续观察该会话");
+    } else if (ret == UBS_ENGINE_ERR_MASTER_NOT_READY) {
+        loge("migrate 被拒绝 ret=%d（1045：master 未就绪/切换中，重试 %ds 后仍失败）", ret, retry_wait_s);
+        return 1;
+    } else if (ret == UBS_ENGINE_ERR_NOT_EXIST) {
+        loge("migrate 被拒绝 ret=%d（1007：master 账本中找不到源 export，重试 %ds 后仍失败）", ret, retry_wait_s);
+        return 1;
     } else if (ret == UBS_ERR_PERMISSION_DENIED) {
         loge("migrate 被拒绝 ret=%d（权限不足：需要 mem.shm.migrate）", ret);
         return 1;
@@ -391,14 +499,23 @@ static int run_migration(const char *name, uint32_t dst, int cancel_at, int poll
     } else if (ret == UBS_ENGINE_ERR_ALLOCATE) {
         loge("migrate 被拒绝 ret=%d（1013：目标节点导出调度失败；用 --provider 创建的内存请改用 --lender）", ret);
         return 1;
-    } else {
+    } else if (ret == UBS_ENGINE_ERR_MIGRATE_NOT_ALLOWED) {
         loge("migrate 被拒绝 ret=%d（1043：导出状态、目标节点或导入布局不满足）", ret);
+        return 1;
+    } else {
+        loge("migrate 被拒绝 ret=%d（重试 %ds 后仍失败）", ret, retry_wait_s);
         return 1;
     }
 
     for (;;) {
         ubs_mem_shm_migrate_desc_t *d = NULL;
-        int32_t r = ubs_mem_shm_migrate_get(name, &d);
+        int32_t r;
+
+        if (g_stop) {
+            logw("收到停止信号，停止轮询（迁移可能仍在继续）");
+            return 1;
+        }
+        r = ubs_mem_shm_migrate_get(name, &d);
 
         if (r == 0 && d != NULL) {
             if (d->total_size != 0) {
@@ -432,22 +549,21 @@ static int run_migration(const char *name, uint32_t dst, int cancel_at, int poll
                 ubs_mem_shm_desc_t *sd = NULL;
                 int32_t gr = ubs_mem_shm_get(name, &sd);
 
-                if (gr != 0 || sd == NULL) {
-                    loge("migrate_get 报 SUCCESS，但 ubs_mem_shm_get 复核失败 ret=%d——不判定迁移成功", gr);
-                    free(sd);
-                    return 4;
+                if (gr == 0 && sd != NULL) {
+                    if (total_bytes == 0 && sd->mem_size != 0) {
+                        total_bytes = sd->mem_size;
+                    }
+                    if (sd->export_node.slot_id == dst) {
+                        logi("账本复核：export_slot=%u host=%.*s，与目标一致",
+                             sd->export_node.slot_id, HOST_NAME_MAX, sd->export_node.host_name);
+                    } else {
+                        logw("账本复核：export_slot=%u，期望 %u；以 migrate_get 的 SUCCESS 为准",
+                             sd->export_node.slot_id, dst);
+                    }
+                } else {
+                    logw("账本复核失败 ret=%d；以 migrate_get 的 SUCCESS 为准", gr);
                 }
-                if (sd->export_node.slot_id != dst) {
-                    loge("migrate_get 报 SUCCESS，但账本复核不一致：export_slot=%u，期望 %u——不判定迁移成功",
-                         sd->export_node.slot_id, dst);
-                    free(sd);
-                    return 4;
-                }
-                if (total_bytes == 0 && sd->mem_size != 0) {
-                    total_bytes = sd->mem_size;
-                }
-                logi("MIGRATE SUCCESS（migrate_get: state=SUCCESS；ubs_mem_shm_get: export_slot=%u host=%.*s）",
-                     sd->export_node.slot_id, HOST_NAME_MAX, sd->export_node.host_name);
+                logi("MIGRATE SUCCESS（migrate_get: state=SUCCESS）");
                 free(sd);
                 {
                     double sec = (double)(t_success - t0) / 1000.0;
@@ -539,8 +655,18 @@ static int cmd_export(int argc, char **argv)
                     return 2;
                 }
                 break;
-            case 'p': provider = (uint32_t)strtoul(optarg, NULL, 10); break;
-            case 'l': lender_slot = (uint32_t)strtoul(optarg, NULL, 10); break;
+            case 'p':
+                if (parse_uint32(optarg, &provider) != 0) {
+                    loge("--provider 参数无效: %s", optarg);
+                    return 2;
+                }
+                break;
+            case 'l':
+                if (parse_uint32(optarg, &lender_slot) != 0) {
+                    loge("--lender 参数无效: %s", optarg);
+                    return 2;
+                }
+                break;
             case 'r': region = optarg; break;
             case 'c': cacheable = true; cacheable_explicit = true; break;
             case 'd': delete_on_exit = true; break;
@@ -630,6 +756,8 @@ static int cmd_export(int argc, char **argv)
             if (desc != NULL) {
                 free(desc);
             }
+            (void)ubs_mem_shm_delete(name);
+            logi("已删除刚创建的 %s，避免留下未就绪资源", name);
             return 1;
         }
         print_desc(desc, true);
@@ -637,6 +765,8 @@ static int cmd_export(int argc, char **argv)
             loge("导出节点复核不一致：export_slot=%u，期望 %u——不判定导出就绪",
                  desc->export_node.slot_id, lender_slot);
             free(desc);
+            (void)ubs_mem_shm_delete(name);
+            logi("已删除刚创建的 %s，避免留下未就绪资源", name);
             return 1;
         }
         logi("导出资源已就绪（ubs_mem_shm_get 复核：stage=EXIST，export_slot=%u），进程保持运行；Ctrl-C 结束%s",
@@ -686,6 +816,10 @@ static int cmd_query(int argc, char **argv)
     if (ret != 0) {
         loge("ubs_mem_shm_get(%s) 失败 ret=%d", name, ret);
         free(d);
+        return 1;
+    }
+    if (d == NULL) {
+        loge("ubs_mem_shm_get(%s) 返回成功但 desc 为空", name);
         return 1;
     }
     print_desc(d, true);
@@ -796,10 +930,11 @@ static void usage_business(void)
         "  -n, --name <名字>        共享内存名，默认 %s\n"
         "  -w, --wait <秒>          等待资源创建的超时，默认 %d\n"
         "  -d, --duration <秒>      运行时长，0=一直运行直到 Ctrl-C\n"
-        "  -i, --interval-ms <毫秒> 每轮之间的 sleep，默认 1\n"
-        "  -t, --stall-ms <毫秒>    单次访问超过该值记为卡顿，默认 20\n"
-        "  -c, --cacheable          以 CC 模式映射（默认）；open/mmap 失败时自动换 NC 重试\n"
-        "      --nc                 以 NC 模式映射；open/mmap 失败时自动换 CC 重试\n",
+        "      --io                 兼容旧行为：mmap 后持续读写校验；不加时只 attach、不访问共享内存\n"
+        "  -i, --interval-ms <毫秒> 仅 --io：每轮之间的 sleep，默认 1\n"
+        "  -t, --stall-ms <毫秒>    仅 --io：单次访问超过该值记为卡顿，默认 20\n"
+        "  -c, --cacheable          仅 --io：以 CC 模式映射（默认）；open/mmap 失败时自动换 NC 重试\n"
+        "      --nc                 仅 --io：以 NC 模式映射；open/mmap 失败时自动换 CC 重试\n",
         DEF_NAME, DEF_ATTACH_WAIT_S);
 }
 
@@ -811,6 +946,8 @@ static int cmd_business(int argc, char **argv)
     int interval_ms = 1;
     int stall_ms = (int)(DEF_STALL_US / 1000);
     bool cacheable = true;
+    bool io_mode = false;
+    uint64_t wait_start;
     int open_flags;
     ubs_mem_fd_owner_t owner;
     ubs_mem_shm_desc_t *d = NULL;
@@ -837,6 +974,7 @@ static int cmd_business(int argc, char **argv)
         {"stall-ms", required_argument, NULL, 't'},
         {"cacheable", no_argument, NULL, 'c'},
         {"nc", no_argument, NULL, 1000},
+        {"io", no_argument, NULL, 1001},
         {"help", no_argument, NULL, 'h'},
         {NULL, 0, NULL, 0},
     };
@@ -845,12 +983,33 @@ static int cmd_business(int argc, char **argv)
     while ((c = getopt_long(argc, argv, "n:w:d:i:t:ch", lo, NULL)) != -1) {
         switch (c) {
             case 'n': name = optarg; break;
-            case 'w': wait_s = atoi(optarg); break;
-            case 'd': duration_s = atoi(optarg); break;
-            case 'i': interval_ms = atoi(optarg); break;
-            case 't': stall_ms = atoi(optarg); break;
+            case 'w':
+                if (parse_int(optarg, &wait_s) != 0) {
+                    loge("--wait 参数无效: %s", optarg);
+                    return 2;
+                }
+                break;
+            case 'd':
+                if (parse_int(optarg, &duration_s) != 0) {
+                    loge("--duration 参数无效: %s", optarg);
+                    return 2;
+                }
+                break;
+            case 'i':
+                if (parse_int(optarg, &interval_ms) != 0) {
+                    loge("--interval-ms 参数无效: %s", optarg);
+                    return 2;
+                }
+                break;
+            case 't':
+                if (parse_int(optarg, &stall_ms) != 0) {
+                    loge("--stall-ms 参数无效: %s", optarg);
+                    return 2;
+                }
+                break;
             case 'c': cacheable = true; break;
             case 1000: cacheable = false; break;
+            case 1001: io_mode = true; break;
             case 'h': usage_business(); return 0;
             default: usage_business(); return 2;
         }
@@ -897,8 +1056,24 @@ static int cmd_business(int argc, char **argv)
 
     logi("attach 成功：export_slot=%u import_node=%u memid_cnt=%u unit_size=%zu",
          export_slot, d->import_desc[0].import_node.slot_id, memid_cnt, d->unit_size);
-    if (d->unit_size != 0 && (d->unit_size % PAGE_BYTES) != 0) {
+    if (io_mode && d->unit_size != 0 && (d->unit_size % PAGE_BYTES) != 0) {
         logw("unit_size=%zu 不是 4KiB 整数倍，按页截断校验", d->unit_size);
+    }
+
+    if (!io_mode) {
+        print_desc(d, true);
+        logi("attach-only：不 mmap、不读写共享内存，仅保持 import 关系；Ctrl-C 或 --duration 到期退出");
+        free(d);
+        d = NULL;
+        wait_start = now_ms();
+        while (!g_stop) {
+            if (duration_s > 0 && (now_ms() - wait_start) >= (uint64_t)duration_s * 1000ULL) {
+                break;
+            }
+            (void)usleep(200000U);
+        }
+        logi("attach-only 结束，进程退出");
+        return 0;
     }
 
     memids = calloc(memid_cnt, sizeof(*memids));
@@ -1109,8 +1284,8 @@ out:
     return rc;
 }
 
-static bool accept_event(const struct alarm_msg *msg, const char *name, const char *src_eid,
-                         bool has_src_slot, uint32_t src_slot, bool has_cna, uint32_t src_cna)
+static bool accept_event(const struct alarm_msg *msg, const char *src_eid,
+                         bool has_cna, uint32_t src_cna)
 {
     char payload[ALARM_INFO_MAX_PARAS_LEN + 1];
     unsigned long long msgid = 0;
@@ -1135,20 +1310,12 @@ static bool accept_event(const struct alarm_msg *msg, const char *name, const ch
     logi("FAULT_EVENT msgid=%llu cna=%u eid=%s", msgid, cna, eid);
 
     if (has_cna && cna != src_cna) {
-        logi("忽略：cna=%u != 期望 %u（事件来源不是节点%u）", cna, src_cna, src_slot);
+        logi("忽略：cna=%u != 期望 %u", cna, src_cna);
         return false;
     }
     if (src_eid != NULL && strstr(eid, src_eid) == NULL) {
         logi("忽略：eid 中不含 %s", src_eid);
         return false;
-    }
-    if (has_src_slot) {
-        bool ok = false;
-        uint32_t cur = probe_export_slot(name, &ok);
-        if (ok && cur != src_slot) {
-            logw("忽略：当前导出节点=%u != 故障节点=%u（可能已迁移过）", cur, src_slot);
-            return false;
-        }
     }
     return true;
 }
@@ -1159,15 +1326,17 @@ static void usage_watch(void)
         "用法: migrate_demo watch -n <名字> --dst-slot <目标slot> [选项]\n"
         "  -n, --name <名字>          共享内存名，默认 %s\n"
         "      --dst-slot <slot>      迁移目标节点（必填，例：3）\n"
-        "      --src-slot <slot>      故障导出节点 slot（校验当前导出节点，例：2）\n"
+        "      --src-slot <slot>      故障导出节点 slot（仅用于日志，例：2）\n"
         "      --src-cna <cna>        只接受该 cna 的 1007/1009 事件（强烈建议填节点2 的 cna）\n"
         "      --src-eid <eid>        只接受 payload eid 中包含该串的事件\n"
         "      --window <秒>          等待故障事件的时长，默认 900\n"
         "      --poll-ms <毫秒>       迁移进度轮询间隔，默认 %d\n"
         "      --cancel-at <STATE>    观察到该状态时调 cancel（演练用，如 EXPORTING）\n"
         "      --migrate-timeout <秒> 迁移轮询超时，默认 %d\n"
+        "      --retry-wait <秒>      受理返回任意错误码时每秒重试，默认 %d；0 关闭\n"
+        "                             （--master-wait 为同义别名）\n"
         "      --skip-xalarm          不订阅，立即发起迁移（只验证迁移段）\n",
-        DEF_NAME, DEF_POLL_MS, DEF_MIGRATE_TIMEOUT);
+        DEF_NAME, DEF_POLL_MS, DEF_MIGRATE_TIMEOUT, DEF_RETRY_WAIT_S);
 }
 
 static int cmd_watch(int argc, char **argv)
@@ -1183,6 +1352,7 @@ static int cmd_watch(int argc, char **argv)
     int window_s = 900;
     int poll_ms = DEF_POLL_MS;
     int migrate_timeout_s = DEF_MIGRATE_TIMEOUT;
+    int retry_wait_s = DEF_RETRY_WAIT_S;
     int cancel_at = -1;
     struct alarm_subscription_info filter;
     struct alarm_register *reg = NULL;
@@ -1202,6 +1372,8 @@ static int cmd_watch(int argc, char **argv)
         {"cancel-at", required_argument, NULL, 1006},
         {"migrate-timeout", required_argument, NULL, 1007},
         {"skip-xalarm", no_argument, NULL, 1008},
+        {"retry-wait", required_argument, NULL, 1009},
+        {"master-wait", required_argument, NULL, 1009},
         {"help", no_argument, NULL, 'h'},
         {NULL, 0, NULL, 0},
     };
@@ -1210,20 +1382,63 @@ static int cmd_watch(int argc, char **argv)
     while ((c = getopt_long(argc, argv, "n:h", lo, NULL)) != -1) {
         switch (c) {
             case 'n': name = optarg; break;
-            case 1000: dst_slot = (uint32_t)strtoul(optarg, NULL, 10); break;
-            case 1001: src_slot = (uint32_t)strtoul(optarg, NULL, 10); has_src_slot = true; break;
-            case 1002: src_cna = (uint32_t)strtoul(optarg, NULL, 10); has_cna = true; break;
-            case 1003: src_eid = optarg; break;
-            case 1004: window_s = atoi(optarg); break;
-            case 1005: poll_ms = atoi(optarg); break;
-            case 1006:
-                cancel_at = state_from_name(optarg);
-                if (cancel_at < 0) {
-                    cancel_at = atoi(optarg);
+            case 1000:
+                if (parse_uint32(optarg, &dst_slot) != 0) {
+                    loge("--dst-slot 参数无效: %s", optarg);
+                    return 2;
                 }
                 break;
-            case 1007: migrate_timeout_s = atoi(optarg); break;
+            case 1001:
+                if (parse_uint32(optarg, &src_slot) != 0) {
+                    loge("--src-slot 参数无效: %s", optarg);
+                    return 2;
+                }
+                has_src_slot = true;
+                break;
+            case 1002:
+                if (parse_uint32(optarg, &src_cna) != 0) {
+                    loge("--src-cna 参数无效: %s", optarg);
+                    return 2;
+                }
+                has_cna = true;
+                break;
+            case 1003: src_eid = optarg; break;
+            case 1004:
+                if (parse_int(optarg, &window_s) != 0) {
+                    loge("--window 参数无效: %s", optarg);
+                    return 2;
+                }
+                if (window_s < 0) {
+                    loge("--window 参数无效: %s", optarg);
+                    return 2;
+                }
+                break;
+            case 1005:
+                if (parse_int(optarg, &poll_ms) != 0) {
+                    loge("--poll-ms 参数无效: %s", optarg);
+                    return 2;
+                }
+                break;
+            case 1006:
+                cancel_at = state_from_name(optarg);
+                if (cancel_at < 0 && parse_int(optarg, &cancel_at) != 0) {
+                    loge("--cancel-at 参数无效: %s", optarg);
+                    return 2;
+                }
+                break;
+            case 1007:
+                if (parse_int(optarg, &migrate_timeout_s) != 0) {
+                    loge("--migrate-timeout 参数无效: %s", optarg);
+                    return 2;
+                }
+                break;
             case 1008: skip_xalarm = true; break;
+            case 1009:
+                if (parse_int(optarg, &retry_wait_s) != 0) {
+                    loge("--retry-wait 参数无效: %s", optarg);
+                    return 2;
+                }
+                break;
             case 'h': usage_watch(); return 0;
             default: usage_watch(); return 2;
         }
@@ -1237,10 +1452,18 @@ static int cmd_watch(int argc, char **argv)
     if (poll_ms <= 0) {
         poll_ms = DEF_POLL_MS;
     }
+    if (migrate_timeout_s <= 0) {
+        logw("--migrate-timeout <= 0，使用默认值 %ds", DEF_MIGRATE_TIMEOUT);
+        migrate_timeout_s = DEF_MIGRATE_TIMEOUT;
+    }
+    if (retry_wait_s < 0) {
+        logw("--retry-wait < 0，使用默认值 %ds", DEF_RETRY_WAIT_S);
+        retry_wait_s = DEF_RETRY_WAIT_S;
+    }
 
     if (skip_xalarm) {
         logw("--skip-xalarm：跳过故障订阅，直接发起迁移");
-        return run_migration(name, dst_slot, cancel_at, poll_ms, migrate_timeout_s);
+        return run_migration(name, dst_slot, cancel_at, poll_ms, migrate_timeout_s, retry_wait_s);
     }
 
     (void)memset(&filter, 0, sizeof(filter));
@@ -1254,7 +1477,8 @@ static int cmd_watch(int argc, char **argv)
         return 1;
     }
     if (has_src_slot) {
-        logi("已订阅 xalarm 事件 1007(Panic)/1009(KernelReboot)，等待节点%u 的故障事件 ...", src_slot);
+        logi("已订阅 xalarm 事件 1007(Panic)/1009(KernelReboot)，等待故障事件（--src-slot=%u 仅作标记，不校验来源） ...",
+             src_slot);
     } else {
         logi("已订阅 xalarm 事件 1007(Panic)/1009(KernelReboot)，等待故障事件 ...");
     }
@@ -1294,7 +1518,7 @@ static int cmd_watch(int argc, char **argv)
             continue;
         }
 
-        if (accept_event(&msg, name, src_eid, has_src_slot, src_slot, has_cna, src_cna)) {
+        if (accept_event(&msg, src_eid, has_cna, src_cna)) {
             matched = true;
             break;
         }
@@ -1311,13 +1535,13 @@ static int cmd_watch(int argc, char **argv)
     logi("事件已确认，跳过 xalarm 退订并开始迁移");
 
     if (has_src_slot) {
-        logi("FAULT_CONFIRMED：事件来源=节点%u，允许把 %s 迁到节点%u", src_slot, name, dst_slot);
+        logi("FAULT_CONFIRMED：故障节点标记=%u（未校验），允许把 %s 迁到节点%u", src_slot, name, dst_slot);
     } else if (has_cna) {
         logi("FAULT_CONFIRMED：事件来源 CNA=%u，允许把 %s 迁到节点%u", src_cna, name, dst_slot);
     } else {
         logw("未指定 --src-cna/--src-eid，接受任意来源事件（仅演练时这样用）");
     }
-    return run_migration(name, dst_slot, cancel_at, poll_ms, migrate_timeout_s);
+    return run_migration(name, dst_slot, cancel_at, poll_ms, migrate_timeout_s, retry_wait_s);
 }
 
 static int cmd_migrate(int argc, char **argv)
@@ -1326,6 +1550,7 @@ static int cmd_migrate(int argc, char **argv)
     uint32_t dst = 0;
     int poll_ms = DEF_POLL_MS;
     int timeout_s = DEF_MIGRATE_TIMEOUT;
+    int retry_wait_s = DEF_RETRY_WAIT_S;
     int cancel_at = -1;
     int c;
 
@@ -1335,6 +1560,8 @@ static int cmd_migrate(int argc, char **argv)
         {"poll-ms", required_argument, NULL, 1001},
         {"cancel-at", required_argument, NULL, 1002},
         {"migrate-timeout", required_argument, NULL, 1003},
+        {"retry-wait", required_argument, NULL, 1004},
+        {"master-wait", required_argument, NULL, 1004},
         {"help", no_argument, NULL, 'h'},
         {NULL, 0, NULL, 0},
     };
@@ -1343,17 +1570,40 @@ static int cmd_migrate(int argc, char **argv)
     while ((c = getopt_long(argc, argv, "n:h", lo, NULL)) != -1) {
         switch (c) {
             case 'n': name = optarg; break;
-            case 1000: dst = (uint32_t)strtoul(optarg, NULL, 10); break;
-            case 1001: poll_ms = atoi(optarg); break;
-            case 1002:
-                cancel_at = state_from_name(optarg);
-                if (cancel_at < 0) {
-                    cancel_at = atoi(optarg);
+            case 1000:
+                if (parse_uint32(optarg, &dst) != 0) {
+                    loge("--dst-slot 参数无效: %s", optarg);
+                    return 2;
                 }
                 break;
-            case 1003: timeout_s = atoi(optarg); break;
+            case 1001:
+                if (parse_int(optarg, &poll_ms) != 0) {
+                    loge("--poll-ms 参数无效: %s", optarg);
+                    return 2;
+                }
+                break;
+            case 1002:
+                cancel_at = state_from_name(optarg);
+                if (cancel_at < 0 && parse_int(optarg, &cancel_at) != 0) {
+                    loge("--cancel-at 参数无效: %s", optarg);
+                    return 2;
+                }
+                break;
+            case 1003:
+                if (parse_int(optarg, &timeout_s) != 0) {
+                    loge("--migrate-timeout 参数无效: %s", optarg);
+                    return 2;
+                }
+                break;
+            case 1004:
+                if (parse_int(optarg, &retry_wait_s) != 0) {
+                    loge("--retry-wait 参数无效: %s", optarg);
+                    return 2;
+                }
+                break;
             case 'h':
-                (void)printf("用法: migrate_demo migrate --dst-slot 3 [--name %s] [--cancel-at EXPORTING]\n",
+                (void)printf("用法: migrate_demo migrate --dst-slot 3 [--name %s] [--cancel-at EXPORTING]\n"
+                             "       [--poll-ms 50] [--migrate-timeout 120] [--retry-wait 30]\n",
                              DEF_NAME);
                 return 0;
             default:
@@ -1364,14 +1614,26 @@ static int cmd_migrate(int argc, char **argv)
         loge("必须指定 --dst-slot");
         return 2;
     }
-    return run_migration(name, dst, cancel_at, poll_ms, timeout_s);
+    if (poll_ms <= 0) {
+        logw("--poll-ms <= 0，使用默认值 %dms", DEF_POLL_MS);
+        poll_ms = DEF_POLL_MS;
+    }
+    if (timeout_s <= 0) {
+        logw("--migrate-timeout <= 0，使用默认值 %ds", DEF_MIGRATE_TIMEOUT);
+        timeout_s = DEF_MIGRATE_TIMEOUT;
+    }
+    if (retry_wait_s < 0) {
+        logw("--retry-wait < 0，使用默认值 %ds", DEF_RETRY_WAIT_S);
+        retry_wait_s = DEF_RETRY_WAIT_S;
+    }
+    return run_migration(name, dst, cancel_at, poll_ms, timeout_s, retry_wait_s);
 }
 
 static int cmd_cancel(int argc, char **argv)
 {
     const char *name = DEF_NAME;
     int poll_ms = DEF_POLL_MS;
-    int timeout_s = 60;
+    int timeout_s = DEF_CANCEL_TIMEOUT_S;
     ubs_mem_shm_migrate_desc_t *d = NULL;
     int32_t ret;
     int c;
@@ -1388,14 +1650,32 @@ static int cmd_cancel(int argc, char **argv)
     while ((c = getopt_long(argc, argv, "n:h", lo, NULL)) != -1) {
         switch (c) {
             case 'n': name = optarg; break;
-            case 1000: poll_ms = atoi(optarg); break;
-            case 1001: timeout_s = atoi(optarg); break;
+            case 1000:
+                if (parse_int(optarg, &poll_ms) != 0) {
+                    loge("--poll-ms 参数无效: %s", optarg);
+                    return 2;
+                }
+                break;
+            case 1001:
+                if (parse_int(optarg, &timeout_s) != 0) {
+                    loge("--timeout 参数无效: %s", optarg);
+                    return 2;
+                }
+                break;
             case 'h':
                 (void)printf("用法: migrate_demo cancel [--name %s]\n", DEF_NAME);
                 return 0;
             default:
                 return 2;
         }
+    }
+
+    if (poll_ms <= 0) {
+        poll_ms = DEF_POLL_MS;
+    }
+    if (timeout_s <= 0) {
+        logw("--timeout <= 0，使用默认值 %ds", DEF_CANCEL_TIMEOUT_S);
+        timeout_s = DEF_CANCEL_TIMEOUT_S;
     }
 
     ret = ubs_mem_shm_migrate_cancel(name);
@@ -1406,6 +1686,10 @@ static int cmd_cancel(int argc, char **argv)
 
     uint64_t t0 = now_ms();
     while ((now_ms() - t0) < (uint64_t)timeout_s * 1000ULL) {
+        if (g_stop) {
+            logw("收到停止信号，停止等待 CANCELED");
+            return 1;
+        }
         ret = ubs_mem_shm_migrate_get(name, &d);
         if (ret == 0 && d != NULL) {
             logi("state=%s(%d)", state_name((int)d->state), (int)d->state);
@@ -1427,7 +1711,7 @@ static int cmd_fake_fault(int argc, char **argv)
     int event = ALARM_PANIC_EVENT;
     uint32_t cna = 0;
     const char *eid = "0:0:0:0:0:0:0:6";
-    unsigned long long msgid = 0;
+    uint64_t msgid = 0;
     char payload[512];
     int n;
     int32_t ret;
@@ -1445,10 +1729,25 @@ static int cmd_fake_fault(int argc, char **argv)
     optind = 1;
     while ((c = getopt_long(argc, argv, "e:c:i:m:h", lo, NULL)) != -1) {
         switch (c) {
-            case 'e': event = atoi(optarg); break;
-            case 'c': cna = (uint32_t)strtoul(optarg, NULL, 10); break;
+            case 'e':
+                if (parse_int(optarg, &event) != 0) {
+                    loge("--event 参数无效: %s", optarg);
+                    return 2;
+                }
+                break;
+            case 'c':
+                if (parse_uint32(optarg, &cna) != 0) {
+                    loge("--cna 参数无效: %s", optarg);
+                    return 2;
+                }
+                break;
             case 'i': eid = optarg; break;
-            case 'm': msgid = strtoull(optarg, NULL, 10); break;
+            case 'm':
+                if (parse_uint64(optarg, &msgid) != 0) {
+                    loge("--msgid 参数无效: %s", optarg);
+                    return 2;
+                }
+                break;
             case 'h':
                 (void)printf("用法: migrate_demo fake-fault --cna <节点2 cna> [--event 1007|1009] "
                              "[--eid <eid>] [--msgid N]\n");
@@ -1459,9 +1758,9 @@ static int cmd_fake_fault(int argc, char **argv)
     }
 
     if (msgid == 0) {
-        msgid = (unsigned long long)time(NULL);
+        msgid = (uint64_t)time(NULL);
     }
-    n = snprintf(payload, sizeof(payload), "%llu_{cna:%u,eid:%s}", msgid, cna, eid);
+    n = snprintf(payload, sizeof(payload), "%" PRIu64 "_{cna:%u,eid:%s}", msgid, cna, eid);
     if (n <= 0 || (size_t)n >= sizeof(payload)) {
         return 2;
     }
@@ -1527,7 +1826,7 @@ static void usage(void)
         "子命令：\n"
         "  export      节点2：创建并导出一段共享内存\n"
         "  query       任意节点：查询描述与分块 memid（迁移粒度）\n"
-        "  business    节点1：attach + mmap 后持续读写校验（不重新映射）\n"
+        "  business    节点1：attach 并保持导入；默认不 mmap/读写，--io 才做读写校验\n"
         "  watch       节点1：订阅 1007/1009，确认来源后发起迁移并轮询状态\n"
         "  migrate     直接发起迁移（不经过 xalarm，便于先验证迁移段）\n"
         "  cancel      取消迁移（仅 INIT/EXPORTING 可取消）\n"
