@@ -2,6 +2,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -59,7 +60,7 @@ int event_log_init(void)
         path = EVENT_LOG_PATH;
     }
 
-    if (mkdir("/var/log/sysSentry", 0755) != 0 && errno != EEXIST) {
+    if (mkdir("/var/log/sysSentry", 0750) != 0 && errno != EEXIST) {
         fprintf(stderr, "mkdir /var/log/sysSentry failed: %s\n", strerror(errno));
     }
 
@@ -139,13 +140,40 @@ void print_event(const struct fault_event *ev)
     event_log_write(line);
 }
 
+static int parse_msgid(const char **sp, unsigned long long *msgid)
+{
+    const char *s = *sp;
+    unsigned long long value = 0;
+
+    if (s == NULL || *s < '0' || *s > '9') {
+        return -1;
+    }
+
+    do {
+        unsigned int digit = (unsigned int)(*s - '0');
+
+        if (value > (ULLONG_MAX - digit) / 10ULL) {
+            return -1;
+        }
+        value = value * 10ULL + digit;
+        s++;
+    } while (*s >= '0' && *s <= '9');
+
+    *sp = s;
+    *msgid = value;
+    return 0;
+}
+
 static int get_msgid(const char *s, unsigned long long *msgid)
 {
-    char *end = NULL;
+    const char *p = s;
+    unsigned long long value = 0;
 
-    errno = 0;
-    *msgid = strtoull(s, &end, 10);
-    return (errno == 0 && end != s) ? 0 : -1;
+    if (parse_msgid(&p, &value) != 0 || *p != '\0') {
+        return -1;
+    }
+    *msgid = value;
+    return 0;
 }
 
 static int get_remote(const char *s, unsigned long long *msgid,
@@ -192,10 +220,12 @@ void handle_event(const struct fault_event *ev)
         send_ack(ALARM_REBOOT_ACK_EVENT, ack);
         break;
     case ALARM_OOM_EVENT: {
-        if (get_msgid(ev->paras, &msgid) != 0) {
+        const char *paras = ev->paras;
+
+        if (parse_msgid(&paras, &msgid) != 0) {
             break;
         }
-        const char *sync_str = strstr(ev->paras, "sync:");
+        const char *sync_str = strstr(paras, "sync:");
         int sync = (sync_str != NULL) ? atoi(sync_str + 5) : 1;
         if (sync == 1) {
             snprintf(ack, sizeof(ack), "%llu_%lu", msgid, 0UL);

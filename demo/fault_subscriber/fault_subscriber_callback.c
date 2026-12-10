@@ -1,11 +1,10 @@
 #include "fault_subscriber_common.h"
 
+#include <stdbool.h>
 #include <stdio.h>
 #include <unistd.h>
 
 #define WAIT_INTERVAL 1
-
-static struct alarm_subscription_info g_filter;
 
 static void alarm_callback(struct alarm_info *info)
 {
@@ -23,11 +22,12 @@ static void alarm_callback(struct alarm_info *info)
 
 static int register_events(void)
 {
+    struct alarm_subscription_info filter;
     int ret = -1;
 
-    make_subscription_filter(&g_filter);
+    make_subscription_filter(&filter);
     for (int i = 0; i < RETRY_TIMES && !fault_stop_requested(); i++) {
-        ret = xalarm_Register(alarm_callback, g_filter);
+        ret = xalarm_Register(alarm_callback, filter);
         if (ret == 0) {
             return 0;
         }
@@ -41,7 +41,7 @@ static int register_events(void)
 int main(void)
 {
     char start_line[256];
-    int registered = 0;
+    bool registered = false;
 
     setvbuf(stdout, NULL, _IOLBF, 0);
 
@@ -63,7 +63,7 @@ int main(void)
             break;
         }
         if (register_events() == 0) {
-            registered = 1;
+            registered = true;
             break;
         }
         sleep(RETRY_INTERVAL);
