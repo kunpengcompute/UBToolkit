@@ -1,0 +1,83 @@
+# 软件包存放的路径
+package_dir: "/home/Packages"
+
+# 测试机信息（用于部署）
+test_hosts:
+  - ip: xx.xx.xx.xx
+    user: root
+    port: 22
+    password: xxx
+    slot_id: 1
+    bmc:                      # 该测试机对应的 BMC 信息
+      ip: xx.xx.xx.xx
+      user: Administrator
+      password: xxx
+      port: 22
+  - ip: xx.xx.xx.xx
+    user: root
+    port: 22
+    password: xxx
+    slot_id: 2
+    bmc:                      # 该测试机对应的 BMC 信息
+      ip: xx.xx.xx.xx
+      user: Administrator
+      password: xxx
+      port: 22
+
+# -------------------- 镜像源配置 --------------------
+proxy: http://ip:port
+
+mirror_repo: |
+  [update]
+  name=update
+  baseurl=xxxxxx
+  priority=1
+  enabled=1
+  sslverify=0
+  gpgcheck=0
+
+  [everything]
+  name=everything
+  baseurl=xxxxxx
+  priority=2
+  enabled=1
+  sslverify=0
+  gpgcheck=0
+
+# -------------------- 内核参数 --------------------
+deploy:
+# 内核的版本可以在yum list --available --showduplicates | grep kernel
+  kernel_version: "kernel-6.6.0-xxxxxx.aarch64"
+  boot_params: "pmd_mapping=100% numa_remote=nofallback,hugetlb_nowatermark,preonline crash_kexec_post_notifiers"
+
+  # 组件指定版本安装
+  umdk_version: 25.12.0-B129.oe2403sp3
+  obmm_version: 1.0-3.oe2403sp3
+  libummu_version: 1.0.3-3.oe2403sp3
+  libcdma_version: 1.0.4-4.oe2403sp3
+  ubutils_version: 1.0.2-6.oe2403sp3
+  ubctl_version: 1.0.3-4.oe2403sp3
+  sysSentry_version: 1.0.3-49.oe2403sp3
+
+  patterns:
+    UBM:
+      - "UBM-2*.aarch64.rpm"
+    UBE:
+      - "UBEngine-mami-1*.rpm"
+    ubse:
+      - "python3-ubs-engine-*.noarch.rpm"
+      - "ubs-engine-1*.aarch64.rpm"
+      - "ubs-engine-client-libs-*.aarch64.rpm"
+      - "ubs-engine-client-devel-*.aarch64.rpm"
+    ubsm: 
+      - "ubs-mem-shmem-*.rpm"
+    hcom:
+      - "ubs-comm-lib-*.aarch64.rpm"
+      - "ubs-comm-devel-*.aarch64.rpm"
+# -------------------- 清理配置 --------------------
+clean:
+  enabled: true
+  components: "1-14"       # 传递到脚本的编号
+
+# 安装虚拟化组件
+virtualization: false
