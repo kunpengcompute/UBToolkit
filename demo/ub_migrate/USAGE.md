@@ -32,6 +32,7 @@
 | `cleanup` | 解除导入或删除 |
 
 ### 1.0 构建与前置检查
+本仓库为演示示例代码，未默认启用安全编译加固选项，生成使用请自行评估安全风险。
 
 依赖：`gcc`、`make`、ubse-client 开发包（`ubse/ubs_engine_mem.h`、`ubse/ubs_error.h`、`libubse-client.so`）、libxalarm 开发包（`xalarm/register_xalarm.h`、`libxalarm.so`）。
 
