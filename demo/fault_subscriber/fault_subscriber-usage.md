@@ -63,6 +63,8 @@ yum install -y libxalarm-devel-{version}
 
 ### 编译
 
+> **说明**：本仓库为演示示例代码，未按生产发布标准完成完整的安全编译加固与验证（当前 `Makefile` 仅启用基础的栈保护、`FORTIFY_SOURCE`、PIE 与 RELRO/`BIND_NOW`），生产使用请自行评估安全风险。
+
 进入本文档所在目录（即 `UBToolkit/demo/fault_subscriber`）后执行 `make`，会一次生成三个可执行文件：
 
 ```bash
