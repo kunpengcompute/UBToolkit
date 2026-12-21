@@ -48,6 +48,8 @@ def install_version_packages(client, components_verison, proxy=None):
         f"{prefix}yum install -y ubutils*-{components_verison['ubutils']} || echo '部分包缺失'",
         f"{prefix}yum install -y umdk-urma-*-{components_verison['umdk']} || echo '部分包缺失'",
         f"{prefix}yum install -y obmm*-{components_verison['obmm']} || echo '部分包缺失'",
+        f"{prefix}yum install -y ubfm-*-conf || echo '部分包缺失'",
+        f"{prefix}yum install -y ubfm-*-dkms || echo '部分包缺失'",
         f"{prefix}yum install -y \
             sysSentry-{components_verison['sysSentry']} \
             libxalarm-{components_verison['sysSentry']} \
