@@ -184,7 +184,6 @@ echo "=========================================="
 
 step=1
 # 检查连线拓扑是否正确
-(( step++ ))
 echo "$step. 检查鲲鹏超节点连线拓扑:"
 TOPO_SCRIPT="$(cd "$(dirname "$0")" && pwd)/check_topology.sh"
 if [ -f "$TOPO_SCRIPT" ]; then
@@ -375,7 +374,7 @@ check_module "mami_fmdevm"
 check_module "mami_mctrlq"
 check_module "mami_linkcom"
 check_module "drv_auth"
-check_module "xshmem"
+check_module "drv_xshmem"
 echo ""
 
 # 10. 检查mami服务

@@ -53,10 +53,10 @@ step2_uninstall() {
 
 # 步骤3：卸载 mempooling
 step3_query() {
-    rpm -qa | grep ubs-engine-rmrs || true
+    rpm -qa | grep rmrs || true
 }
 step3_uninstall() {
-    local pkgs=$(rpm -qa | grep ubs-engine-rmrs)
+    local pkgs=$(rpm -qa | grep rmrs)
     if [[ -n "$pkgs" ]]; then
         for pkg in $pkgs; do
             info "卸载 $pkg"
@@ -67,35 +67,35 @@ step3_uninstall() {
     fi
 }
 
-# 步骤4：卸载 UBTurbo
+# 步骤4：卸载 ham
 step4_query() {
-    rpm -qa | grep ubturbo-rmrs || true
+    rpm -qa | grep ham || true
 }
 step4_uninstall() {
-    local pkgs=$(rpm -qa | grep ubturbo-rmrs)
+    local pkgs=$(rpm -qa | grep ham)
     if [[ -n "$pkgs" ]]; then
         for pkg in $pkgs; do
             info "卸载 $pkg"
             rpm -e --nodeps "$pkg" || warn "卸载 $pkg 失败"
         done
     else
-        warn "未找到 ubturbo-rmrs 相关包"
+        warn "未找到 ham 相关包"
     fi
 }
 
-# 步骤5：卸载 SMAP
+# 步骤5：卸载 ubturbo
 step5_query() {
-    rpm -qa | grep ubturbo-smap || true
+    rpm -qa | grep ubturbo || true
 }
 step5_uninstall() {
-    local pkgs=$(rpm -qa | grep -e ubturbo-smap -e ubturbo-ubdma)
+    local pkgs=$(rpm -qa | grep ubturbo)
     if [[ -n "$pkgs" ]]; then
         for pkg in $pkgs; do
             info "卸载 $pkg"
             rpm -e --nodeps "$pkg" || warn "卸载 $pkg 失败"
         done
     else
-        warn "未找到 ubturbo-smap 相关包"
+        warn "未找到 ubturbo 相关包"
     fi
 }
 
@@ -171,16 +171,27 @@ step9_uninstall() {
     fi
 }
 
-# 步骤10：卸载 UBE (原步骤9)
+# 步骤10：卸载 UBE (原步骤9)，含 mami 内核态模块
 step10_pre() {
     info "停止 mami 服务"
     systemctl stop mami 2>/dev/null || warn "停止 mami 服务失败（服务可能不存在）"
 }
 step10_query() {
-    rpm -qa | grep UBE || true
+    rpm -qa | grep -e UBE -e ubfm || true
 }
 step10_uninstall() {
-    local pkgs=$(rpm -qa | grep UBE)
+    # 卸载 mami 内核态模块（按加载的逆序 rmmod）
+    info "卸载 mami 内核态模块:"
+    for mod in drv_xshmem drv_auth mami_linkcom mami_mctrlq mami_fmdevm mami_ubfabric; do
+        if lsmod | grep -q "^${mod}"; then
+            if modprobe -r "$mod" 2>/dev/null; then
+                info "  已卸载模块 $mod"
+            else
+                warn "  卸载模块 $mod 失败（可能仍被使用）"
+            fi
+        fi
+    done
+    local pkgs=$(rpm -qa | grep -e UBE -e ubfm)
     if [[ -n "$pkgs" ]]; then
         for pkg in $pkgs; do
             info "卸载 $pkg"
@@ -267,8 +278,8 @@ declare -A STEP_NAME=(
     [1]="卸载 openstack"
     [2]="卸载 virtagent"
     [3]="卸载 mempooling"
-    [4]="卸载 UBTurbo"
-    [5]="卸载 SMAP"
+    [4]="卸载 ham"
+    [5]="卸载 Ubturbo"
     [6]="卸载 UBSMD"
     [7]="卸载 UBSE"
     [8]="卸载 HCOM"
