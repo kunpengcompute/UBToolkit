@@ -64,6 +64,10 @@ def main():
         for ube_pattern in ube_patterns:
             if not install_rpm(client, software_dir, ube_pattern):
                 all_ok = False
+        modprobe_cmd = f"modprobe mami_ubfabric && modprobe mami_fmdevm && modprobe mami_mctrlq && modprobe mami_linkcom && modprobe drv_auth && modprobe xshmem"
+        print(f"  执行命令: {modprobe_cmd}")
+        exec_cmd(client, modprobe_cmd, use_login_shell=False)
+        exec_cmd(client, "systemctl restart mami",  use_login_shell=False)
         # 安装 UBM：优先使用专用目录，失败则尝试 UBE 目录
         for ubm_pattern in ubm_patterns:
             if not install_rpm(client, software_dir, ubm_pattern, "--nodeps --replacefiles"):

@@ -183,7 +183,19 @@ echo "开始检查鲲鹏超节点环境配置..."
 echo "=========================================="
 
 step=1
+# 检查连线拓扑是否正确
+echo "$step. 检查鲲鹏超节点连线拓扑:"
+TOPO_SCRIPT="$(cd "$(dirname "$0")" && pwd)/check_topology.sh"
+if [ -f "$TOPO_SCRIPT" ]; then
+    bash "$TOPO_SCRIPT"
+else
+    log_warning "同目录下未找到 check_topology.sh，跳过连线拓扑检查"
+fi
+echo ""
+
+
 # 1. 检查海思驱动模块
+(( step++ ))
 echo "$step. 检查海思驱动模块加载情况:"
 modules=("ubfi" "ummu_core" "ummu" "ubus" "ubase" "unic" "udma" "cdma")
 for module in "${modules[@]}"; do
@@ -354,6 +366,17 @@ else
 fi
 echo ""
 
+# 10. 检查mami内核态
+(( step++ ))
+echo "$step. 检查mami内核状态:"
+check_module "mami_ubfabric"
+check_module "mami_fmdevm"
+check_module "mami_mctrlq"
+check_module "mami_linkcom"
+check_module "drv_auth"
+check_module "drv_xshmem"
+echo ""
+
 # 10. 检查mami服务
 (( step++ ))
 echo "$step. 检查mami服务状态:"
@@ -440,6 +463,11 @@ echo ""
 echo "$step. 检查ubse服务:"
 check_service "ubse"
 # ================================================
+
+ubse_group=$(id ubse | grep "ubm_nuds")
+if [ -z "$ubse_group" ]; then
+    log_error "ubse用户组异常，ubse应在ubm_nuds群组里，请执行: sudo usermod -aG ubm_nuds ubse"
+fi
 
 echo "================================================================="
 echo "                  UBSE 集群状态检查工具"
@@ -591,6 +619,13 @@ echo ""
 echo "$step. 检查ubsmd服务状态:"
 check_service "ubsmd"
 echo ""
+
+# 询问是否进行环境验证测试
+read -p "是否要进行测试? (y/n): "
+if [ "$perform_test" != "y" ] && [ "$perform_test" != "Y" ]; then
+    echo "用户选择不进行测试"
+    exit 0
+fi
 
 # 打流测试选择
 (( step++ ))
